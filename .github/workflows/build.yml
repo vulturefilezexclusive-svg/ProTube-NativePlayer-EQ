@@ -1,1 +1,22 @@
-Build ProTubeEQ dot dylib, on push and workflow dispatch, permissions contents write, concurrency group build, cancel in progress, jobs build on macOS twenty-six, steps to check out, resolve iPhone SDK, compile check sources, build the dylib with all the frameworks, ad-hoc codesign, verify, upload artifact, and publish as a prerelease
+name: Build ProTubeEQ.dylib
+"on":
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: |
+          SDKROOT=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun clang -arch arm64 -isysroot "$SDKROOT" -miphoneos-version-min=16.4 -dynamiclib -fobjc-arc -O2 -Wall -install_name @executable_path/Frameworks/ProTubeEQ.dylib -Isrc src/*.m -framework Foundation -framework UIKit -framework WebKit -framework AVFoundation -framework MediaToolbox -framework AudioToolbox -framework Accelerate -framework CoreMedia -framework MediaPlayer -o ProTubeEQ.dylib
+          codesign --force --sign - --timestamp=none ProTubeEQ.dylib
+          file ProTubeEQ.dylib
+          shasum -a 256 ProTubeEQ.dylib
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}-${{ github.run_attempt }}" ProTubeEQ.dylib --repo "${{ github.repository }}" --title "ProTubeEQ dylib" --notes "Automated build" --prerelease
