@@ -4,6 +4,10 @@
 #import <UIKit/UIKit.h>
 #import <sys/utsname.h>
 #import <stdarg.h>
+#import <signal.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <string.h>
 
 static const unsigned long long kPTLogMaxBytes = 512 * 1024; // ~512 KB, then rotate to .old
 
@@ -72,6 +76,7 @@ static void PTDiagAppendLocked(NSString *message) {
         NSString *line = [NSString stringWithFormat:@"%@ %@\n",
                           [PTDiagFormatter() stringFromDate:[NSDate date]], message];
         [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh synchronizeFile]; // survive an immediate crash
     } @catch (NSException *e) {
         // Logging must never take the app down; drop the line.
     }
@@ -115,11 +120,40 @@ static void PTUncaughtExceptionHandler(NSException *exception) {
     [lock unlock];
 }
 
+// Fatal-signal record: precomputed path + async-signal-safe write only,
+// then restore default disposition and re-raise so the crash proceeds.
+static char PTDiagCrashPath[1024];
+static void PTSignalHandler(int sig) {
+    int fd = open(PTDiagCrashPath, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (fd >= 0) {
+        char buf[128];
+        int len = snprintf(buf, sizeof(buf),
+                           "CRASH signal %d (see device crash log)\n", sig);
+        if (len > 0) (void)write(fd, buf, (size_t)len);
+        fsync(fd);
+        close(fd);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
 + (void)installCrashHandler {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         PTPreviousExceptionHandler = NSGetUncaughtExceptionHandler();
         NSSetUncaughtExceptionHandler(&PTUncaughtExceptionHandler);
+        const char *path = PTDiagLogPath().fileSystemRepresentation;
+        if (path) {
+            strlcpy(PTDiagCrashPath, path, sizeof(PTDiagCrashPath));
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = PTSignalHandler;
+            sigemptyset(&sa.sa_mask);
+            sigaction(SIGSEGV, &sa, NULL);
+            sigaction(SIGABRT, &sa, NULL);
+            sigaction(SIGBUS, &sa, NULL);
+            sigaction(SIGILL, &sa, NULL);
+        }
     });
 }
 

@@ -84,6 +84,27 @@ static BOOL PTIsYouTubeHost(NSURL *url) {
            [host isEqualToString:@"youtu.be"] || [host hasSuffix:@".youtu.be"];
 }
 
+// Auth pages are completely hands-off (sign-in crash on device 2026-12-16:
+// accounts.google.com/ServiceLogin loaded, app died ~2s later). No delegate
+// evaluation, no JS injection, no KVO/js-route handling beyond one log line.
+static BOOL PTIsAuthURL(NSURL *url) {
+    NSString *host = url.host.lowercaseString;
+    if (!host) return NO;
+    NSString *path = url.path.lowercaseString ?: @"";
+    if ([host isEqualToString:@"accounts.google.com"] ||
+        [host isEqualToString:@"accounts.youtube.com"] ||
+        [host isEqualToString:@"consent.youtube.com"] ||
+        [host hasSuffix:@".google.com"] ||
+        [host isEqualToString:@"google.com"])
+        return YES;
+    if (([host isEqualToString:@"youtube.com"] || [host hasSuffix:@".youtube.com"]) &&
+        ([path hasPrefix:@"/signin"] || [path hasPrefix:@"/accounts"] ||
+         [path hasPrefix:@"/o/oauth2"] || [path hasPrefix:@"/oauth"] ||
+         [path containsString:@"servicelogin"]))
+        return YES;
+    return NO;
+}
+
 // Log an evaluated URL: host + path + videoID only, never query strings
 // (they can carry tokens) and never signed stream URLs.
 static void PTLogEvaluation(NSString *source, NSURL *url, NSString *videoID) {
@@ -173,6 +194,11 @@ static void PTPresentPlayer(NSString *videoID, NSString *source) {
 // Evaluate a candidate URL from any net. Returns YES if intercepted.
 static BOOL PTEvaluateURL(NSURL *url, NSString *source, BOOL logMiss) {
     if (!PT_FLAG_INTERCEPT) return NO;
+    if (PTIsAuthURL(url)) {
+        [PTDiagnostics log:@"intercept auth-excluded %@ host=%@ path=%@",
+         source, url.host ?: @"(none)", url.path ?: @"(none)"];
+        return NO;
+    }
     NSString *videoID = PTVideoIDFromURL(url);
     if (videoID || logMiss) PTLogEvaluation(source, url, videoID);
     if (!videoID) return NO;
@@ -311,7 +337,7 @@ static NSString *const kPTRouteObserverJS =
         ((void (*)(id, SEL, WKWebView *, WKNavigation *))original)
             (self, _cmd, webView, navigation);
     }
-    if (PT_FLAG_SPA && PT_FLAG_INTERCEPT) {
+    if (PT_FLAG_SPA && PT_FLAG_INTERCEPT && !PTIsAuthURL(webView.URL)) {
         [webView evaluateJavaScript:kPTRouteObserverJS
                   completionHandler:^(id _Nullable result, NSError * _Nullable error) {
             if (error) {
@@ -363,6 +389,7 @@ static IMP PTOrigSetNavigationDelegate;
 static IMP PTOrigInitFrameConfig;
 static IMP PTOrigInitCoder;
 static IMP PTOrigDealloc;
+static BOOL PTDeallocDefinedOnWKWebView;
 
 static char kPTKVORegisteredKey;
 static char kPTKVOContext;
@@ -485,7 +512,15 @@ static void PTDealloc(id self, SEL _cmd) {
             // Already removed; never block dealloc.
         }
     }
-    ((void (*)(id, SEL))PTOrigDealloc)(self, _cmd);
+    if (PTDeallocDefinedOnWKWebView) {
+        ((void (*)(id, SEL))PTOrigDealloc)(self, _cmd);
+    } else {
+        struct objc_super superInfo = {
+            self, class_getSuperclass([WKWebView class])
+        };
+        ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)
+            (&superInfo, _cmd);
+    }
 }
 
 static void PTInstallInterceptHooks(void) {
@@ -500,12 +535,22 @@ static void PTInstallInterceptHooks(void) {
                                                 (IMP)PTInitFrameConfig, NULL);
         PTOrigInitCoder = PTReplaceMethod(cls, @selector(initWithCoder:),
                                           (IMP)PTInitCoder, NULL);
+        {
+            unsigned int count = 0;
+            Method *methods = class_copyMethodList(cls, &count);
+            for (unsigned int i = 0; i < count; i++)
+                if (method_getName(methods[i]) == NSSelectorFromString(@"dealloc"))
+                    PTDeallocDefinedOnWKWebView = YES;
+            free(methods);
+        }
         PTOrigDealloc = PTReplaceMethod(cls, NSSelectorFromString(@"dealloc"), (IMP)PTDealloc, NULL);
         [PTDiagnostics log:@"intercept hooks installed loadRequest=%d setDelegate=%d "
          "initFrameConfig=%d initCoder=%d dealloc=%d",
          PTOrigLoadRequest != NULL, PTOrigSetNavigationDelegate != NULL,
          PTOrigInitFrameConfig != NULL, PTOrigInitCoder != NULL,
          PTOrigDealloc != NULL];
+        [PTDiagnostics log:@"intercept dealloc chain: wkOwnDealloc=%d (super-send otherwise)",
+         PTDeallocDefinedOnWKWebView];
     });
 }
 
