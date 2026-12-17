@@ -3,19 +3,7 @@
 // scrollable content, CADisplayLink spectrum at 30 fps.
 #import "PTCommon.h"
 #import "PTDiagnostics.h"
-// QuartzCore is not in the workflow's linked frameworks; declare
-// CADisplayLink locally and resolve the class at runtime.
-typedef struct { float minimum; float maximum; float preferred; } CAFrameRateRange;
-static inline CAFrameRateRange CAFrameRateRangeMake(float mn, float mx, float pf) {
-    CAFrameRateRange r; r.minimum = mn; r.maximum = mx; r.preferred = pf; return r;
-}
-@interface CADisplayLink : NSObject
-+ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
-@property (nonatomic) CAFrameRateRange preferredFrameRateRange;
-@property (nonatomic) NSInteger preferredFramesPerSecond;
-- (void)addToRunLoop:(NSRunLoop *)runLoop forMode:(NSRunLoopMode)mode;
-- (void)invalidate;
-@end
+#import <QuartzCore/QuartzCore.h> // declarations only; class resolved at runtime (not linked)
 #import <math.h>
 
 static UIColor *PTPanelBG(void)     { return [UIColor colorWithRed:0x11/255.0 green:0x11/255.0 blue:0x11/255.0 alpha:1]; }
@@ -75,7 +63,7 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
 
 @implementation PTEQBandColumn
 - (instancetype)initWithFreqLabel:(NSString *)freq index:(NSInteger)index {
-    self = [super initWithFrame:CGRectZero];
+    self = [super initWithFrame:CGRectMake(0, 0, 0, 0)];
     if (!self) return nil;
     _bandIndex = index;
     _valueLabel = [[UILabel alloc] init];
@@ -115,11 +103,11 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
     UILabel *freqLabel = [self viewWithTag:99];
     freqLabel.frame = CGRectMake(0, h - 16, w, 16);
     CGFloat trackLen = MAX(40.0, h - 40);
-    _slider.transform = CGAffineTransformIdentity;
+    _slider.transform = (CGAffineTransform){1, 0, 0, 1, 0, 0};
     _slider.bounds = CGRectMake(0, 0, trackLen, 31);
     _slider.center = CGPointMake(w / 2, h / 2);
     // -90 degrees: slider minimum at the bottom, maximum at the top.
-    _slider.transform = CGAffineTransformMakeRotation(-M_PI_2);
+    _slider.transform = (CGAffineTransform){cos(-M_PI_2), sin(-M_PI_2), -sin(-M_PI_2), cos(-M_PI_2), 0, 0};
 }
 @end
 
@@ -134,7 +122,7 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
     float _dragStartValue;
 }
 - (instancetype)initWithTitle:(NSString *)title {
-    self = [super initWithFrame:CGRectZero];
+    self = [super initWithFrame:CGRectMake(0, 0, 0, 0)];
     if (!self) return nil;
     _title = [title copy];
     self.backgroundColor = [UIColor clearColor];
@@ -164,7 +152,7 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
 - (void)accessibilityIncrement { self.value = _value + 1; [self sendActionsForControlEvents:UIControlEventValueChanged]; }
 - (void)accessibilityDecrement { self.value = _value - 1; [self sendActionsForControlEvents:UIControlEventValueChanged]; }
 - (void)drawRect:(CGRect)rect {
-    CGPoint center = CGPointMake(CGRectGetMidX(rect), CGRectGetMidY(rect));
+    CGPoint center = CGPointMake(rect.origin.x + rect.size.width / 2, rect.origin.y + rect.size.height / 2);
     CGFloat radius = MIN(rect.size.width, rect.size.height) / 2 - 6;
     float fraction = (_value + 12.f) / 24.f;
     CGFloat start = M_PI * 0.75;                    // 7:30 position (min)
@@ -243,8 +231,8 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
 
 // Horizontal slider row: [title 86] [slider] [value 58]
 - (UIStackView *)pt_sliderRow:(NSString *)title min:(float)min max:(float)max
-                       action:(SEL)action slider:(UISlider **)outSlider
-                   valueLabel:(UILabel **)outValue {
+                       action:(SEL)action slider:(UISlider * __strong *)outSlider
+                   valueLabel:(UILabel * __strong *)outValue {
     UILabel *titleLabel = [self pt_label:title size:13 weight:UIFontWeightMedium
                                    color:[UIColor whiteColor]];
     [titleLabel.widthAnchor constraintEqualToConstant:86].active = YES;
@@ -273,7 +261,7 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
 }
 
 - (UIStackView *)pt_knobColumn:(PTEQKnob *)knob title:(NSString *)title
-                    valueLabel:(UILabel **)outValue {
+                    valueLabel:(UILabel * __strong *)outValue {
     UILabel *titleLabel = [self pt_label:title size:13 weight:UIFontWeightSemibold
                                    color:[UIColor whiteColor]];
     UILabel *value = [self pt_label:@"+0.0 dB" size:11 weight:UIFontWeightMedium
@@ -339,7 +327,7 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
     header.alignment = UIStackViewAlignmentCenter;
     [stack addArrangedSubview:header];
 
-    _spectrum = [[PTEQSpectrumView alloc] initWithFrame:CGRectZero];
+    _spectrum = [[PTEQSpectrumView alloc] initWithFrame:CGRectMake(0, 0, 0, 0)];
     [_spectrum.heightAnchor constraintEqualToConstant:92].active = YES;
     [stack addArrangedSubview:_spectrum];
 
@@ -462,7 +450,7 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
     _displayLink = [NSClassFromString(@"CADisplayLink") displayLinkWithTarget:self
                                                selector:@selector(pt_spectrumTick)];
     if (@available(iOS 15.0, *))
-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(30, 30, 30);
+        _displayLink.preferredFrameRateRange = (CAFrameRateRange){30, 30, 30};
     else
         _displayLink.preferredFramesPerSecond = 30;
     [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];

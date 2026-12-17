@@ -729,7 +729,7 @@ static void PTTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames,
                 return;
             }
             AVMutableAudioMixInputParameters *params =
-                [[AVMutableAudioMixInputParameters alloc] initWithTrack:track];
+                [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
             [params setAudioTapProcessor:tap];
             CFRelease(tap);   // input parameters retain the tap
 

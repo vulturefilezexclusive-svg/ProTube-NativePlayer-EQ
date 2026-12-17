@@ -500,7 +500,7 @@ static void PTInstallInterceptHooks(void) {
                                                 (IMP)PTInitFrameConfig, NULL);
         PTOrigInitCoder = PTReplaceMethod(cls, @selector(initWithCoder:),
                                           (IMP)PTInitCoder, NULL);
-        PTOrigDealloc = PTReplaceMethod(cls, @selector(dealloc), (IMP)PTDealloc, NULL);
+        PTOrigDealloc = PTReplaceMethod(cls, NSSelectorFromString(@"dealloc"), (IMP)PTDealloc, NULL);
         [PTDiagnostics log:@"intercept hooks installed loadRequest=%d setDelegate=%d "
          "initFrameConfig=%d initCoder=%d dealloc=%d",
          PTOrigLoadRequest != NULL, PTOrigSetNavigationDelegate != NULL,

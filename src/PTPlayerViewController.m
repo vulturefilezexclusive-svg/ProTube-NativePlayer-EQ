@@ -946,7 +946,7 @@ static NSString *PTFormatTime(double seconds) {
     if (recognizer.state != UIGestureRecognizerStateRecognized) return;
     if (!self.player) return;
     CGFloat x = [recognizer locationInView:self.view].x;
-    CGFloat width = CGRectGetWidth(self.view.bounds);
+    CGFloat width = self.view.bounds.size.width;
     if (width <= 0) return;
     if (x < width / 3.0) {
         [self seekBy:-10];
@@ -969,7 +969,7 @@ static NSString *PTFormatTime(double seconds) {
     }
     NSLayoutConstraint *rippleX =
         [self.rippleLabel.centerXAnchor constraintEqualToAnchor:self.view.leadingAnchor
-                                                        constant:CGRectGetWidth(self.view.bounds) * fraction];
+                                                        constant:self.view.bounds.size.width * fraction];
     rippleX.identifier = @"PTRippleCenterX";
     rippleX.active = YES;
     [self.view bringSubviewToFront:self.rippleLabel];
