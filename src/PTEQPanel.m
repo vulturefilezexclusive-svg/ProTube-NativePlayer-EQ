@@ -3,7 +3,19 @@
 // scrollable content, CADisplayLink spectrum at 30 fps.
 #import "PTCommon.h"
 #import "PTDiagnostics.h"
-#import <QuartzCore/QuartzCore.h>
+// QuartzCore is not in the workflow's linked frameworks; declare
+// CADisplayLink locally and resolve the class at runtime.
+typedef struct { float minimum; float maximum; float preferred; } CAFrameRateRange;
+static inline CAFrameRateRange CAFrameRateRangeMake(float mn, float mx, float pf) {
+    CAFrameRateRange r; r.minimum = mn; r.maximum = mx; r.preferred = pf; return r;
+}
+@interface CADisplayLink : NSObject
++ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
+@property (nonatomic) CAFrameRateRange preferredFrameRateRange;
+@property (nonatomic) NSInteger preferredFramesPerSecond;
+- (void)addToRunLoop:(NSRunLoop *)runLoop forMode:(NSRunLoopMode)mode;
+- (void)invalidate;
+@end
 #import <math.h>
 
 static UIColor *PTPanelBG(void)     { return [UIColor colorWithRed:0x11/255.0 green:0x11/255.0 blue:0x11/255.0 alpha:1]; }
@@ -447,7 +459,7 @@ static float PTRoundTo(float v, float step) { return roundf(v / step) * step; }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self pt_refreshFromEngine];
-    _displayLink = [CADisplayLink displayLinkWithTarget:self
+    _displayLink = [NSClassFromString(@"CADisplayLink") displayLinkWithTarget:self
                                                selector:@selector(pt_spectrumTick)];
     if (@available(iOS 15.0, *))
         _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(30, 30, 30);

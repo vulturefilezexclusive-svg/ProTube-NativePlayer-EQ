@@ -11,7 +11,18 @@
 //   6. KVO / notifications / teardown
 #import "PTCommon.h"
 #import "PTDiagnostics.h"        // +log: / +exportFileURL (sibling builder)
-#import <AVKit/AVKit.h>          // AVPictureInPictureController
+// AVKit is not in the workflow's linked frameworks, so declare the PiP
+// controller interface locally and resolve the class at runtime.
+@interface AVPictureInPictureController : NSObject
++ (BOOL)isPictureInPictureSupported;
+- (instancetype)initWithPlayerLayer:(AVPlayerLayer *)playerLayer;
+@property (nonatomic, weak) id delegate;
+@property (nonatomic) BOOL canStartPictureInPictureAutomaticallyFromInline;
+@property (nonatomic, readonly, getter=isPictureInPictureActive) BOOL pictureInPictureActive;
+@property (nonatomic, readonly, getter=isPictureInPicturePossible) BOOL pictureInPicturePossible;
+- (void)startPictureInPicture;
+- (void)stopPictureInPicture;
+@end
 #import <MediaPlayer/MediaPlayer.h> // MPNowPlayingInfoCenter / MPRemoteCommandCenter
 #import <QuartzCore/QuartzCore.h>
 
@@ -28,8 +39,7 @@ static NSString *PTFormatTime(double seconds) {
     return [NSString stringWithFormat:@"%ld:%02ld", m, s];
 }
 
-@interface PTPlayerViewController () <AVPictureInPictureControllerDelegate,
-                                      UIGestureRecognizerDelegate>
+@interface PTPlayerViewController () <UIGestureRecognizerDelegate>
 
 // Identity / metadata (metadata keys per PTCommon.h)
 @property (nonatomic, copy) NSString *videoID;
@@ -289,7 +299,7 @@ static NSString *PTFormatTime(double seconds) {
 
     self.titleLabel = [[UILabel alloc] init];
     self.titleLabel.textColor = [UIColor whiteColor];
-    self.titleLabel.font = [UIFont semiboldSystemFontOfSize:16];
+    self.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
     self.titleLabel.numberOfLines = 1;
     self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
@@ -337,8 +347,7 @@ static NSString *PTFormatTime(double seconds) {
     [NSLayoutConstraint activateConstraints:@[
         [closeButton.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16],
         [closeButton.centerYAnchor constraintEqualToAnchor:safe.topAnchor constant:26],
-        closeButton.translatesAutoresizingMaskIntoConstraints = NO;
-    [closeButton.widthAnchor constraintEqualToConstant:36],
+        [closeButton.widthAnchor constraintEqualToConstant:36],
         [closeButton.heightAnchor constraintEqualToConstant:36],
 
         [rightStack.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16],
@@ -1237,14 +1246,15 @@ static NSString *PTFormatTime(double seconds) {
 #pragma mark - Picture in Picture
 
 - (void)setupPictureInPicture {
-    if (![AVPictureInPictureController isPictureInPictureSupported]) {
+    Class pipClass = NSClassFromString(@"AVPictureInPictureController");
+    if (!pipClass || ![pipClass isPictureInPictureSupported]) {
         PTLog(@"PiP not supported on this device");
         [PTDiagnostics log:@"PiP not supported"];
         return;
     }
     if (!self.playerLayer) return;
     AVPictureInPictureController *pip =
-        [[AVPictureInPictureController alloc] initWithPlayerLayer:self.playerLayer];
+        [[pipClass alloc] initWithPlayerLayer:self.playerLayer];
     pip.delegate = self;
     // Lets playback continue in PiP when the user backgrounds the app.
     pip.canStartPictureInPictureAutomaticallyFromInline = YES;
