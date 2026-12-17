@@ -694,72 +694,121 @@ static void PTTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames,
         [PTDiagnostics log:@"EQ: attach skipped: pt.eq kill switch off"];
         return;
     }
-    if (_attachedItem == item && _installedMix) return;
+    // Already installed and the system hasn't reset our mix: nothing to do.
+    // (Player VC re-calls this on readyToPlay; if AVFoundation dropped the
+    // mix during load, item.audioMix != _installedMix and we reinstall.)
+    if (_attachedItem == item && _installedMix && item.audioMix == _installedMix)
+        return;
     [self detach];
     unsigned int gen = ++_attachGeneration;
     __weak PTEQEngine *weakSelf = self;
+    __weak AVPlayerItem *weakItem = item;
 
-    void (^install)(NSArray<AVAssetTrack *> *, NSError *) =
-    ^(NSArray<AVAssetTrack *> *tracks, NSError *error) {
+    // HLS (separate audio rendition): the audio track does not exist until
+    // the item has loaded its playlist — asset loadTracks returns empty
+    // immediately after extraction (device diagnostics 2026-12-16). Retry
+    // with backoff, checking item.tracks first (rendition tracks surface
+    // there), then asset tracks, until ~20s have passed.
+    __block void (^attempt)(NSInteger);
+    attempt = ^(NSInteger n) {
         dispatch_async(dispatch_get_main_queue(), ^{
             PTEQEngine *self = weakSelf;
-            if (!self || gen != self->_attachGeneration) return;  // superseded
-            AVAssetTrack *track = tracks.firstObject;
-            if (error || !track) {
-                PTLog(@"attach failed: no audio track (%@)", error);
-                [PTDiagnostics log:@"EQ: attach failed: no audio track (%@)",
-                      error.localizedDescription ?: @"none"];
-                return;
-            }
-            __atomic_add_fetch(&self->_state->refCount, 1, __ATOMIC_RELAXED);
-            MTAudioProcessingTapCallbacks callbacks = {
-                kMTAudioProcessingTapCallbacksVersion_0,
-                self->_state,
-                PTTapInit, PTTapFinalize, PTTapPrepare, PTTapUnprepare, PTTapProcess
-            };
-            MTAudioProcessingTapRef tap = NULL;
-            OSStatus status = MTAudioProcessingTapCreate(
-                kCFAllocatorDefault, &callbacks,
-                kMTAudioProcessingTapCreationFlag_PostEffects, &tap);
-            if (status != noErr || !tap) {
-                __atomic_sub_fetch(&self->_state->refCount, 1, __ATOMIC_ACQ_REL);
-                PTLog(@"attach failed: MTAudioProcessingTapCreate %d", (int)status);
-                [PTDiagnostics log:@"EQ: attach failed: tap create OSStatus %d",
-                      (int)status];
-                return;
-            }
-            AVMutableAudioMixInputParameters *params =
-                [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
-            [params setAudioTapProcessor:tap];
-            CFRelease(tap);   // input parameters retain the tap
+            AVPlayerItem *item = weakItem;
+            if (!self || !item || gen != self->_attachGeneration) return;
+            if (self->_installedMix && item.audioMix == self->_installedMix) return;
 
-            AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
+            NSMutableArray<AVAssetTrack *> *audioTracks = [NSMutableArray array];
+            for (AVPlayerItemTrack *t in item.tracks)
+                if ([t.assetTrack.mediaType isEqualToString:AVMediaTypeAudio])
+                    [audioTracks addObject:t.assetTrack];
+            NSString *source = @"item.tracks";
+            if (!audioTracks.count) {
+                source = @"asset";
+                [audioTracks addObjectsFromArray:
+                    [item.asset tracksWithMediaType:AVMediaTypeAudio]];
+            }
+            [PTDiagnostics log:@"EQ: attach attempt %ld status=%ld itemTracks=%lu audioTracks=%lu source=%@",
+             (long)n, (long)item.status, (unsigned long)item.tracks.count,
+             (unsigned long)audioTracks.count, source];
+
+            if (!audioTracks.count) {
+                if (item.status == AVPlayerItemStatusFailed) {
+                    [PTDiagnostics log:@"EQ: attach gave up: item failed error=%@",
+                     item.error.localizedDescription ?: @"-"];
+                    return;
+                }
+                static const NSTimeInterval delays[] =
+                    {0.5, 0.5, 1.0, 1.0, 1.5, 2.0, 2.0, 3.0, 3.0, 4.0};
+                if (n < (NSInteger)(sizeof(delays)/sizeof(delays[0]))) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)(delays[n] * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{ attempt(n + 1); });
+                } else {
+                    [PTDiagnostics log:@"EQ: attach failed: no audio track after %ld attempts status=%ld itemTracks=%lu",
+                     (long)(n + 1), (long)item.status,
+                     (unsigned long)item.tracks.count];
+                }
+                return;
+            }
+
+            // Install a tap on every audio track (HLS may expose several
+            // renditions; the audible one gets processed either way).
             NSMutableArray *all = [NSMutableArray array];
+            NSMutableSet<NSNumber *> *covered = [NSMutableSet set];
+            for (AVAssetTrack *track in audioTracks) {
+                if ([covered containsObject:@(track.trackID)]) continue;
+                [covered addObject:@(track.trackID)];
+                __atomic_add_fetch(&self->_state->refCount, 1, __ATOMIC_RELAXED);
+                MTAudioProcessingTapCallbacks callbacks = {
+                    kMTAudioProcessingTapCallbacksVersion_0,
+                    self->_state,
+                    PTTapInit, PTTapFinalize, PTTapPrepare, PTTapUnprepare, PTTapProcess
+                };
+                MTAudioProcessingTapRef tap = NULL;
+                OSStatus status = MTAudioProcessingTapCreate(
+                    kCFAllocatorDefault, &callbacks,
+                    kMTAudioProcessingTapCreationFlag_PostEffects, &tap);
+                if (status != noErr || !tap) {
+                    __atomic_sub_fetch(&self->_state->refCount, 1, __ATOMIC_ACQ_REL);
+                    [PTDiagnostics log:@"EQ: attach failed: tap create OSStatus %d trackID %d",
+                     (int)status, (int)track.trackID];
+                    continue;
+                }
+                AVMutableAudioMixInputParameters *params =
+                    [AVMutableAudioMixInputParameters audioMixInputParametersWithTrack:track];
+                [params setAudioTapProcessor:tap];
+                CFRelease(tap);   // input parameters retain the tap
+                [all addObject:params];
+                // Log the track format now; tap prepare logs the real ASBD.
+                CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)
+                    track.formatDescriptions.firstObject;
+                const AudioStreamBasicDescription *asbd = fmt
+                    ? CMAudioFormatDescriptionGetStreamBasicDescription(fmt) : NULL;
+                [PTDiagnostics log:@"EQ: tap installed trackID %d sr=%.0f ch=%u bits=%u (ASBD confirmed at prepare)",
+                 (int)track.trackID, asbd ? asbd->mSampleRate : 0,
+                 asbd ? (unsigned)asbd->mChannelsPerFrame : 0,
+                 asbd ? (unsigned)asbd->mBitsPerChannel : 0];
+            }
+            if (!all.count) {
+                [PTDiagnostics log:@"EQ: attach failed: no tap could be created"];
+                return;
+            }
             // Preserve any pre-existing mix parameters for other tracks.
             for (AVAudioMixInputParameters *existing in item.audioMix.inputParameters)
-                if (existing.trackID != track.trackID) [all addObject:existing];
-            [all addObject:params];
+                if (![covered containsObject:@(existing.trackID)])
+                    [all addObject:existing];
+            AVMutableAudioMix *mix = [AVMutableAudioMix audioMix];
             mix.inputParameters = all;
-
             self->_previousMix = item.audioMix;
             item.audioMix = mix;
             self->_installedMix = mix;
             self->_attachedItem = item;
-            PTLog(@"tap attached to item %@ trackID %d", item, (int)track.trackID);
-            [PTDiagnostics log:@"EQ: tap attached trackID %d (format logged at prepare)",
-                  (int)track.trackID];
+            PTLog(@"tap attached attempt %ld tracks %@", (long)n, covered);
+            [PTDiagnostics log:@"EQ: attach succeeded attempt %ld trackIDs=%@",
+             (long)n, covered];
         });
     };
-
-    AVAsset *asset = item.asset;
-    if (@available(iOS 16.0, *)) {
-        [asset loadTracksWithMediaType:AVMediaTypeAudio completionHandler:install];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        install([asset tracksWithMediaType:AVMediaTypeAudio], nil);
-#pragma clang diagnostic pop
-    }
+    attempt(0);
 }
 
 - (void)detach {

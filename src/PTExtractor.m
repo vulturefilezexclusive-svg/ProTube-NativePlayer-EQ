@@ -342,36 +342,61 @@ static void PTMaybeStripVP9(NSURL *manifestURL, NSString *videoID, NSString *use
         });
     };
 
-    PTRequestPlayer(videoID, @"VISIONOS", 101, PTVisionOSClient(),
-    ^(NSURL *hlsURL, NSDictionary *meta, NSString *playability,
-      NSString *reason, NSError *error) {
-        if (hlsURL && [playability isEqualToString:@"OK"]) {
-            succeed(hlsURL, meta, @"VISIONOS", PTVisionOSClient()[@"userAgent"]);
+    // Ladder: VISIONOS -> IOS. A client that answers playability=OK but
+    // returns no HLS manifest is retried once automatically (observed on
+    // device 2026-12-16: IOS OK/no-HLS, manual retry succeeded) before
+    // moving down the ladder / failing.
+    NSArray<NSDictionary *> *clients = @[
+        @{@"label": @"VISIONOS", @"id": @101, @"ctx": PTVisionOSClient()},
+        @{@"label": @"IOS",      @"id": @5,   @"ctx": PTIOSClient()},
+    ];
+    __block NSString *fallbackReason = nil;
+    __block NSDictionary *fallbackMeta = nil;
+    __block NSString *fallbackPlayability = nil;
+    __block void (^tryClient)(NSUInteger, BOOL);
+    tryClient = ^(NSUInteger idx, BOOL isRetry) {
+        if (idx >= clients.count) {
+            NSString *message = fallbackReason
+                ? [NSString stringWithFormat:@"Video unavailable: %@", fallbackReason]
+                : [NSString stringWithFormat:
+                      @"No playable stream (last playability %@)",
+                      fallbackPlayability ?: @"error"];
+            [PTDiagnostics log:@"extract failed videoID=%@ lastPlayability=%@ reason=%@",
+             videoID, fallbackPlayability ?: @"(none)", fallbackReason ?: @"-"];
+            finish(nil, fallbackMeta, PTMakeError(5, message));
             return;
         }
-        // Ladder step 2: IOS client HLS (e.g. "made for kids" is unavailable
-        // on VISIONOS). Keep VISIONOS metadata/reason as fallbacks.
-        [PTDiagnostics log:@"extract VISIONOS unusable (playability=%@ hls=%d error=%@); trying IOS",
-         playability ?: @"(none)", hlsURL != nil, error.localizedDescription ?: @"-"];
-        PTRequestPlayer(videoID, @"IOS", 5, PTIOSClient(),
-        ^(NSURL *iosHLS, NSDictionary *iosMeta, NSString *iosPlayability,
-          NSString *iosReason, NSError *iosError) {
-            if (iosHLS && [iosPlayability isEqualToString:@"OK"]) {
-                succeed(iosHLS, iosMeta ?: meta, @"IOS", PTIOSClient()[@"userAgent"]);
+        NSDictionary *client = clients[idx];
+        NSString *label = client[@"label"];
+        PTRequestPlayer(videoID, label, [client[@"id"] integerValue], client[@"ctx"],
+        ^(NSURL *hlsURL, NSDictionary *meta, NSString *playability,
+          NSString *reason, NSError *error) {
+            if (hlsURL && [playability isEqualToString:@"OK"]) {
+                succeed(hlsURL, meta ?: fallbackMeta, label,
+                        client[@"ctx"][@"userAgent"]);
                 return;
             }
-            NSString *bestReason = iosReason ?: reason;
-            NSString *message = bestReason
-                ? [NSString stringWithFormat:@"Video unavailable: %@", bestReason]
-                : [NSString stringWithFormat:
-                      @"No playable stream (VISIONOS %@, IOS %@)",
-                      playability ?: @"error", iosPlayability ?: @"error"];
-            [PTDiagnostics log:@"extract failed videoID=%@ visionos=%@ ios=%@ reason=%@",
-             videoID, playability ?: @"(none)", iosPlayability ?: @"(none)",
-             bestReason ?: @"-"];
-            finish(nil, iosMeta ?: meta, PTMakeError(5, message));
+            if (!fallbackReason && reason) fallbackReason = reason;
+            if (!fallbackMeta && meta) fallbackMeta = meta;
+            fallbackPlayability = playability;
+            BOOL okNoHLS = [playability isEqualToString:@"OK"] && !hlsURL;
+            if (okNoHLS && !isRetry) {
+                [PTDiagnostics log:@"extract %@ OK but no HLS; auto-retrying once", label];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.6 * NSEC_PER_SEC)),
+                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                    ^{ tryClient(idx, YES); });
+                return;
+            }
+            [PTDiagnostics log:@"extract %@ unusable (playability=%@ hls=%d retry=%d error=%@)%@",
+             label, playability ?: @"(none)", hlsURL != nil, isRetry,
+             error.localizedDescription ?: @"-",
+             idx + 1 < clients.count ? @"; trying next client" : @""];
+            tryClient(idx + 1, NO);
         });
-    });
+    };
+    tryClient(0, NO);
+
 }
 
 @end

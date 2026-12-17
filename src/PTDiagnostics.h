@@ -10,7 +10,7 @@
 #ifndef PT_DIAGNOSTICS_H
 #define PT_DIAGNOSTICS_H
 
-#define PT_DYLIB_VERSION @"1.0.0"
+#define PT_DYLIB_VERSION @"1.0.1"
 
 @interface PTDiagnostics : NSObject
 

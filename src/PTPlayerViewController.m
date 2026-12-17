@@ -1476,6 +1476,10 @@ static NSString *PTFormatTime(double seconds) {
             [PTDiagnostics log:@"playerItem status=%ld error=%@",
                                (long)status, self.playerItem.error];
             if (status == AVPlayerItemStatusReadyToPlay) {
+                // Audio track exists by now; (re)install EQ tap if the
+                // early attach found no track or the mix was reset.
+                if (PT_FLAG_EQ)
+                    [[PTEQEngine shared] attachToPlayerItem:self.playerItem];
                 // Honor the captions toggle (default Off) once the asset
                 // actually exposes its legible selection group.
                 if (PT_FLAG_CAPTIONS && !self.captionsEnabled) {
