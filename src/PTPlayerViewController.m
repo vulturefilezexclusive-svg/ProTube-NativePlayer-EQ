@@ -92,6 +92,7 @@ static NSString *PTFormatTime(double seconds) {
 - (void)buildInterface;
 - (void)fetchAndPlay;
 - (void)setupPlayerWithURL:(NSURL *)url metadata:(NSDictionary *)metadata;
+- (void)finishSetupWithAsset:(AVURLAsset *)asset;
 - (void)showError:(NSError *)error;
 - (void)teardown;
 - (void)togglePlayPause;
@@ -632,8 +633,41 @@ static NSString *PTFormatTime(double seconds) {
     self.ended = NO;
     self.errorView.hidden = YES;
 
-    AVPlayerItem *item = [AVPlayerItem playerItemWithURL:url];
-    item.preferredPeakBitRate = self.preferredPeakBitRate;
+    // v1.0.2: hand AVPlayer the ORIGINAL remote manifest (local rewritten
+    // playlist never loaded on device: status Unknown, zero tracks).
+    // Load asset values async first so failures surface in diagnostics
+    // instead of a silent black player.
+    NSUInteger generation = self.fetchGeneration;
+    [PTDiagnostics log:@"player setup urlScheme=%@ host=%@ fileURL=%d",
+     url.scheme ?: @"(none)", url.host ?: @"(none)", url.isFileURL];
+    AVURLAsset *asset = [AVURLAsset URLAssetWithURL:url options:nil];
+    __weak __typeof(self) weakSelfForAsset = self;
+    [asset loadValuesAsynchronouslyForKeys:@[@"tracks", @"playable", @"duration"]
+                         completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __typeof(self) strongSelf = weakSelfForAsset;
+            if (!strongSelf || strongSelf.tornDown ||
+                generation != strongSelf.fetchGeneration) return;
+            NSError *tracksError = nil, *playableError = nil;
+            AVKeyValueStatus tracksStatus =
+                [asset statusOfValueForKey:@"tracks" error:&tracksError];
+            AVKeyValueStatus playableStatus =
+                [asset statusOfValueForKey:@"playable" error:&playableError];
+            [PTDiagnostics log:@"asset load tracksStatus=%ld tracks=%lu playableStatus=%ld playable=%d tracksError=%@ playableError=%@",
+             (long)tracksStatus, (unsigned long)asset.tracks.count,
+             (long)playableStatus, asset.playable,
+             tracksError.localizedDescription ?: @"-",
+             playableError.localizedDescription ?: @"-"];
+            [strongSelf finishSetupWithAsset:asset];
+        });
+    }];
+}
+
+- (void)finishSetupWithAsset:(AVURLAsset *)asset {
+    AVPlayerItem *item = [AVPlayerItem playerItemWithAsset:asset];
+    // Cap variant selection (~1080p avc1) instead of playlist rewriting.
+    item.preferredPeakBitRate =
+        self.preferredPeakBitRate > 0 ? self.preferredPeakBitRate : 10000000;
     self.playerItem = item;
 
     AVPlayer *player = [AVPlayer playerWithPlayerItem:item];

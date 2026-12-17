@@ -22,7 +22,7 @@ static inline BOOL PTFlag(NSString *key, BOOL def) {
 #define PT_FLAG_PIP         PTFlag(@"pt.pip", YES)
 #define PT_FLAG_CAPTIONS    PTFlag(@"pt.captions", YES)
 #define PT_FLAG_BACKGROUND  PTFlag(@"pt.background", YES)   // bg audio + lock screen
-#define PT_FLAG_STRIP_VP9   PTFlag(@"pt.stripVP9", YES)     // cap HLS at avc1 1080p
+#define PT_FLAG_STRIP_VP9   PTFlag(@"pt.stripVP9", NO)      // OFF: local rewritten playlist never loaded on device (v1.0.1); remote manifest + peak-bitrate cap instead
 
 // ---- Extractor ----
 @interface PTExtractor : NSObject

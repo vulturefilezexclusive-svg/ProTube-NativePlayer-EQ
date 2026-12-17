@@ -1,20 +1,21 @@
 // PTIntercept.m — watch-URL interception for ProTube NativePlayer+EQ.
 // Pure ObjC+C, ARC, iOS 16.4+. No substrate: plain runtime method replacement.
 //
-// Three nets, because no single one catches every navigation style:
-//   1. -[WKWebView loadRequest:] replacement — programmatic loads.
-//   2. Navigation-delegate class replacement — link clicks etc. Delegates are
-//      app objects, so when the app calls setNavigationDelegate: we replace
-//      webView:decidePolicyForNavigationAction:decisionHandler: (and
-//      webView:didFinishNavigation:) ON THE DELEGATE'S CLASS, once per class,
-//      chaining to the original IMP for everything we don't intercept. If the
-//      delegate doesn't implement a method at all, we install ours and allow
-//      non-matching navigations ourselves.
-//   3. SPA fallback (PT_FLAG_SPA): KVO on WKWebView.URL (registered from the
-//      swizzled init) plus a JS route observer injected after
-//      didFinishNavigation that reports pushState/replaceState/popstate URL
-//      changes through a script message handler. SPA navigations often fire
-//      neither loadRequest: nor decidePolicy, hence this net.
+// Two nets (v1.0.2 — crash-surface reduction):
+//   1. -[WKWebView loadRequest:] replacement — programmatic loads. Only
+//      youtube/youtu.be URLs are evaluated; everything else chains to the
+//      original IMP immediately, untouched and unlogged.
+//   2. SPA fallback (PT_FLAG_SPA): a JS route observer installed as a
+//      WKUserScript (document-end, main frame) from the swizzled inits,
+//      reporting pushState/replaceState/popstate URL changes through a
+//      script message handler. The observer bails out entirely on
+//      google.com hosts so auth pages run none of our JS.
+// REMOVED in v1.0.2 after SIGSEGVs on device right after delegate log
+// lines (external-link chain + accounts.google.com/ServiceLogin):
+// navigation-delegate decidePolicy/didFinish class swizzles,
+// setNavigationDelegate: swizzle, KVO on WKWebView.URL, and the
+// WKWebView dealloc swizzle (only needed for KVO removal). The JS net
+// caught every watch navigation the delegate net did, so nothing is lost.
 //
 // Matched: youtube.com/watch?v=ID (any *.youtube.com subdomain) and
 // youtu.be/ID. Deliberately NOT matched (stay in web): /live/, /shorts/,
@@ -212,8 +213,7 @@ static BOOL PTEvaluateURL(NSURL *url, NSString *source, BOOL logMiss) {
 // Install newIMP for sel on cls (adding an override if sel is only inherited,
 // replacing if defined directly on cls — never mutating a superclass).
 // Returns the previous IMP (inherited or direct), or NULL if sel is not
-// implemented anywhere in the hierarchy; in that case `types` must be
-// supplied so the method can be added fresh.
+// implemented anywhere in the hierarchy.
 static IMP PTReplaceMethod(Class cls, SEL sel, IMP newIMP, const char *types) {
     Method existing = class_getInstanceMethod(cls, sel);
     IMP previous = existing ? method_getImplementation(existing) : NULL;
@@ -225,177 +225,13 @@ static IMP PTReplaceMethod(Class cls, SEL sel, IMP newIMP, const char *types) {
     return previous;
 }
 
-// ------------------------------------------- navigation-delegate class hook
-//
-// Original IMPs per delegate class, keyed by class pointer. Value is an
-// NSValue-wrapped IMP, or NSNull when the delegate never implemented the
-// method (our hook then supplies the default behaviour itself).
-static NSMutableDictionary *PTDecidePolicyOriginals(void) {
-    static NSMutableDictionary *dict;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ dict = [NSMutableDictionary dictionary]; });
-    return dict;
-}
-static NSMutableDictionary *PTDidFinishOriginals(void) {
-    static NSMutableDictionary *dict;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ dict = [NSMutableDictionary dictionary]; });
-    return dict;
-}
-static NSMutableSet *PTSwizzledDelegateClasses(void) {
-    static NSMutableSet *set;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ set = [NSMutableSet set]; });
-    return set;
-}
-
-// Walk the class hierarchy: the stored original for the nearest swizzled
-// class wins (handles subclass instances of a swizzled delegate class).
-static IMP PTLookupOriginal(NSDictionary *dict, id object) {
-    @synchronized (dict) {
-        for (Class cls = object_getClass(object); cls; cls = class_getSuperclass(cls)) {
-            id value = dict[[NSValue valueWithPointer:(__bridge void *)cls]];
-            if (value) {
-                return value == [NSNull null] ? NULL : (IMP)[value pointerValue];
-            }
-        }
-    }
-    return NULL;
-}
-
-static void PTStoreOriginal(NSMutableDictionary *dict, Class cls, IMP imp) {
-    @synchronized (dict) {
-        dict[[NSValue valueWithPointer:(__bridge void *)cls]] =
-            imp ? [NSValue valueWithPointer:(void *)imp] : [NSNull null];
-    }
-}
-
-// If a superclass was swizzled first, class_getInstanceMethod on the subclass
-// returns OUR hook IMP as the "original" — storing that would recurse.
-// Resolve through to the superclass's stored original instead.
-static IMP PTResolveOriginal(NSDictionary *dict, Class cls, IMP candidate, IMP hookIMP) {
-    if (!candidate || candidate != hookIMP) return candidate;
-    @synchronized (dict) {
-        for (Class c = class_getSuperclass(cls); c; c = class_getSuperclass(c)) {
-            id value = dict[[NSValue valueWithPointer:(__bridge void *)c]];
-            if (value) return value == [NSNull null] ? NULL : (IMP)[value pointerValue];
-        }
-    }
-    return NULL;
-}
-
-// JS route observer injected after didFinishNavigation (SPA net). Reports
-// location changes to the ptRoute script message handler registered at
-// webview creation. Idempotent per page via the __ptRouteObserver guard.
-static NSString *const kPTRouteObserverJS =
-    @"(function(){if(window.__ptRouteObserver)return;window.__ptRouteObserver=true;"
-    @"var last=location.href;"
-    @"function notify(){if(location.href!==last){last=location.href;"
-    @"try{window.webkit.messageHandlers.ptRoute.postMessage(location.href);}catch(e){}}}"
-    @"var ps=history.pushState,rs=history.replaceState;"
-    @"history.pushState=function(){ps.apply(this,arguments);notify();};"
-    @"history.replaceState=function(){rs.apply(this,arguments);notify();};"
-    @"window.addEventListener('popstate',notify);"
-    @"setInterval(notify,1000);})();";
-
-// Hook implementations. These run with `self` = the app's delegate object;
-// they must not touch ivars. Originals are recovered per-class above.
-@interface PTDelegateHookImpl : NSObject <WKNavigationDelegate>
-@end
-
-@implementation PTDelegateHookImpl
-
-- (void)webView:(WKWebView *)webView
-    decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
-                    decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
-    NSURL *url = navigationAction.request.URL;
-    // targetFrame is nil for new-window navigations (target=_blank): treat
-    // those as main-frame intent so watch links still intercept.
-    BOOL isMainFrame = !navigationAction.targetFrame ||
-                       navigationAction.targetFrame.isMainFrame;
-    // decisionHandler must be called exactly once: by us on intercept or
-    // when there is no original, otherwise by the original implementation.
-    if (isMainFrame && PTEvaluateURL(url, @"delegate", YES)) {
-        decisionHandler(WKNavigationActionPolicyCancel);
-        return;
-    }
-    if (!isMainFrame && PTIsYouTubeHost(url)) {
-        PTLogEvaluation(@"delegate-subframe", url, nil);
-    }
-    IMP original = PTLookupOriginal(PTDecidePolicyOriginals(), self);
-    if (original) {
-        ((void (*)(id, SEL, WKWebView *, WKNavigationAction *,
-                   void (^)(WKNavigationActionPolicy)))original)
-            (self, _cmd, webView, navigationAction, decisionHandler);
-    } else {
-        decisionHandler(WKNavigationActionPolicyAllow);
-    }
-}
-
-- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    IMP original = PTLookupOriginal(PTDidFinishOriginals(), self);
-    if (original) {
-        ((void (*)(id, SEL, WKWebView *, WKNavigation *))original)
-            (self, _cmd, webView, navigation);
-    }
-    if (PT_FLAG_SPA && PT_FLAG_INTERCEPT && !PTIsAuthURL(webView.URL)) {
-        [webView evaluateJavaScript:kPTRouteObserverJS
-                  completionHandler:^(id _Nullable result, NSError * _Nullable error) {
-            if (error) {
-                [PTDiagnostics log:@"spa JS observer inject failed code=%ld %@",
-                 (long)error.code, error.localizedDescription];
-            }
-        }];
-    }
-}
-
-@end
-
-// Replace the two delegate methods on this exact class, once per class.
-static void PTSwizzleDelegateClass(Class cls) {
-    if (!cls) return;
-    NSMutableSet *done = PTSwizzledDelegateClasses();
-    NSValue *key = [NSValue valueWithPointer:(__bridge void *)cls];
-    @synchronized (done) {
-        if ([done containsObject:key]) return;
-        [done addObject:key];
-    }
-    SEL decideSel = @selector(webView:decidePolicyForNavigationAction:decisionHandler:);
-    SEL finishSel = @selector(webView:didFinishNavigation:);
-    Method decideHook = class_getInstanceMethod([PTDelegateHookImpl class], decideSel);
-    Method finishHook = class_getInstanceMethod([PTDelegateHookImpl class], finishSel);
-    IMP decideHookIMP = method_getImplementation(decideHook);
-    IMP finishHookIMP = method_getImplementation(finishHook);
-
-    IMP decideOriginal = PTReplaceMethod(cls, decideSel, decideHookIMP,
-                                         method_getTypeEncoding(decideHook));
-    decideOriginal = PTResolveOriginal(PTDecidePolicyOriginals(), cls,
-                                       decideOriginal, decideHookIMP);
-    PTStoreOriginal(PTDecidePolicyOriginals(), cls, decideOriginal);
-
-    IMP finishOriginal = PTReplaceMethod(cls, finishSel, finishHookIMP,
-                                         method_getTypeEncoding(finishHook));
-    finishOriginal = PTResolveOriginal(PTDidFinishOriginals(), cls,
-                                       finishOriginal, finishHookIMP);
-    PTStoreOriginal(PTDidFinishOriginals(), cls, finishOriginal);
-
-    [PTDiagnostics log:@"intercept delegate class hooked: %@ (decideOriginal=%d finishOriginal=%d)",
-     NSStringFromClass(cls), decideOriginal != NULL, finishOriginal != NULL];
-}
-
 // ------------------------------------------------------- WKWebView hooks
 
 static IMP PTOrigLoadRequest;
-static IMP PTOrigSetNavigationDelegate;
 static IMP PTOrigInitFrameConfig;
 static IMP PTOrigInitCoder;
-static IMP PTOrigDealloc;
-static BOOL PTDeallocDefinedOnWKWebView;
 
-static char kPTKVORegisteredKey;
-static char kPTKVOContext;
-
-// SPA net observer: KVO on WKWebView.URL + ptRoute script messages.
+// SPA net: ptRoute script messages from the user-script route observer.
 // Singleton; holds no strong reference to any webview.
 @interface PTURLObserver : NSObject <WKScriptMessageHandler>
 + (instancetype)shared;
@@ -410,118 +246,84 @@ static char kPTKVOContext;
     return instance;
 }
 
-- (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object
-                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
-                       context:(void *)context {
-    if (context != &kPTKVOContext) {
-        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
-        return;
-    }
-    if (!PT_FLAG_SPA) return;
-    WKWebView *webView = (WKWebView *)object;
-    NSURL *url = webView.URL;
-    if (PTEvaluateURL(url, @"kvo", PTIsYouTubeHost(url))) {
-        [webView stopLoading]; // halt the web watch page behind our player
-    }
-}
-
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     if (!PT_FLAG_SPA) return;
     NSString *href = [message.body isKindOfClass:[NSString class]] ? message.body : nil;
     NSURL *url = href.length ? [NSURL URLWithString:href] : nil;
-    if (!url) return;
-    if (PTEvaluateURL(url, @"js-route", PTIsYouTubeHost(url))) {
-        [message.webView stopLoading];
+    if (!url || !PTIsYouTubeHost(url)) return; // only YouTube routes matter
+    if (PTEvaluateURL(url, @"js-route", YES)) {
+        [message.webView stopLoading]; // halt web watch page behind player
     }
 }
 
 @end
 
-// Register the ptRoute handler on a configuration. Mutates the caller's
-// configuration object (shared userContentController) — pragmatic and
-// name-namespaced; a duplicate registration throws and is caught, which
-// also covers configurations reused across webviews.
-static void PTAddRouteHandler(WKWebViewConfiguration *configuration) {
-    if (!configuration) return;
-    @try {
-        [configuration.userContentController
-            addScriptMessageHandler:[PTURLObserver shared] name:@"ptRoute"];
-    } @catch (NSException *e) {
-        [PTDiagnostics log:@"spa route handler registration skipped: %@", e.name];
-    }
-}
+// Route observer user script. Bails on google.com (auth) hosts so sign-in
+// pages run none of our JS. Reports current URL once at document-end plus
+// every pushState/replaceState/popstate change and a 1s poll fallback.
+static NSString *const kPTRouteObserverJS =
+    @"(function(){"
+    @"if(/(^|\\.)google\\.com$/.test(location.hostname))return;"
+    @"if(window.__ptRouteObserver)return;window.__ptRouteObserver=true;"
+    @"var last='';"
+    @"function notify(){if(location.href!==last){last=location.href;"
+    @"try{window.webkit.messageHandlers.ptRoute.postMessage(location.href);}catch(e){}}}"
+    @"var ps=history.pushState,rs=history.replaceState;"
+    @"history.pushState=function(){ps.apply(this,arguments);notify();};"
+    @"history.replaceState=function(){rs.apply(this,arguments);notify();};"
+    @"window.addEventListener('popstate',notify);"
+    @"setInterval(notify,1000);notify();})();";
 
-static void PTRegisterKVO(WKWebView *webView) {
-    if (!webView) return;
-    if (objc_getAssociatedObject(webView, &kPTKVORegisteredKey)) return;
-    objc_setAssociatedObject(webView, &kPTKVORegisteredKey, @YES,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [webView addObserver:[PTURLObserver shared] forKeyPath:@"URL"
-                 options:NSKeyValueObservingOptionNew context:&kPTKVOContext];
+// Register handler + user script on a configuration BEFORE init copies it.
+// Configurations/userContentControllers may be shared across webviews:
+// dedupe by scanning existing user scripts for our marker, and catch the
+// duplicate-handler exception.
+static void PTAddRouteObserver(WKWebViewConfiguration *configuration) {
+    if (!configuration || !PT_FLAG_SPA) return;
+    WKUserContentController *ucc = configuration.userContentController;
+    if (!ucc) return;
+    @try {
+        [ucc addScriptMessageHandler:[PTURLObserver shared] name:@"ptRoute"];
+    } @catch (NSException *e) {
+        // Already registered on this controller; fine.
+    }
+    for (WKUserScript *script in ucc.userScripts) {
+        if ([script.source containsString:@"__ptRouteObserver"]) return;
+    }
+    WKUserScript *script = [[WKUserScript alloc]
+        initWithSource:kPTRouteObserverJS
+         injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+      forMainFrameOnly:YES];
+    [ucc addUserScript:script];
 }
 
 static WKNavigation *PTLoadRequest(id self, SEL _cmd, NSURLRequest *request) {
-    if (PTEvaluateURL(request.URL, @"loadRequest", YES)) {
+    NSURL *url = request.URL;
+    // Absolute minimum for non-YouTube: chain original immediately.
+    if (url && PTIsYouTubeHost(url) && PTEvaluateURL(url, @"loadRequest", YES)) {
         return nil; // intercepted: do not load the watch page
     }
     return ((WKNavigation * (*)(id, SEL, NSURLRequest *))PTOrigLoadRequest)
         (self, _cmd, request);
 }
 
-static void PTSetNavigationDelegate(id self, SEL _cmd, id<WKNavigationDelegate> delegate) {
-    // Hook the delegate's class regardless of the current flag value: the
-    // hooks themselves honour PT_FLAG_INTERCEPT at evaluation time, so a
-    // runtime flag flip works without re-setting the delegate.
-    if (delegate) PTSwizzleDelegateClass([delegate class]);
-    ((void (*)(id, SEL, id))PTOrigSetNavigationDelegate)(self, _cmd, delegate);
-}
-
 static id PTInitFrameConfig(id self, SEL _cmd, CGRect frame,
                             WKWebViewConfiguration *configuration) {
-    // Handler must be on the configuration BEFORE init copies it.
-    PTAddRouteHandler(configuration);
-    id webView = ((id (*)(id, SEL, CGRect, WKWebViewConfiguration *))PTOrigInitFrameConfig)
+    // Observer must be on the configuration BEFORE init copies it.
+    PTAddRouteObserver(configuration);
+    return ((id (*)(id, SEL, CGRect, WKWebViewConfiguration *))PTOrigInitFrameConfig)
         (self, _cmd, frame, configuration);
-    PTRegisterKVO(webView);
-    return webView;
 }
 
 static id PTInitCoder(id self, SEL _cmd, NSCoder *coder) {
     id webView = ((id (*)(id, SEL, NSCoder *))PTOrigInitCoder)(self, _cmd, coder);
     if (webView) {
-        // Configuration already copied; adding the handler now usually still
-        // takes effect via the shared userContentController, and KVO covers
-        // SPA changes even if it doesn't.
-        PTAddRouteHandler([(WKWebView *)webView configuration]);
-        PTRegisterKVO(webView);
+        // Configuration already copied; shared userContentController means
+        // the observer usually still takes effect for future navigations.
+        PTAddRouteObserver([(WKWebView *)webView configuration]);
     }
     return webView;
-}
-
-// KVO observers must be removed before dealloc or KVO raises. Installed only
-// on WKWebView itself (PTReplaceMethod never touches a superclass), chaining
-// to the original dealloc IMP.
-static void PTDealloc(id self, SEL _cmd) {
-    if (objc_getAssociatedObject(self, &kPTKVORegisteredKey)) {
-        objc_setAssociatedObject(self, &kPTKVORegisteredKey, nil,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        @try {
-            [self removeObserver:[PTURLObserver shared] forKeyPath:@"URL"
-                         context:&kPTKVOContext];
-        } @catch (NSException *e) {
-            // Already removed; never block dealloc.
-        }
-    }
-    if (PTDeallocDefinedOnWKWebView) {
-        ((void (*)(id, SEL))PTOrigDealloc)(self, _cmd);
-    } else {
-        struct objc_super superInfo = {
-            self, class_getSuperclass([WKWebView class])
-        };
-        ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)
-            (&superInfo, _cmd);
-    }
 }
 
 static void PTInstallInterceptHooks(void) {
@@ -530,28 +332,14 @@ static void PTInstallInterceptHooks(void) {
         Class cls = [WKWebView class];
         PTOrigLoadRequest = PTReplaceMethod(cls, @selector(loadRequest:),
                                             (IMP)PTLoadRequest, NULL);
-        PTOrigSetNavigationDelegate = PTReplaceMethod(cls, @selector(setNavigationDelegate:),
-                                                      (IMP)PTSetNavigationDelegate, NULL);
         PTOrigInitFrameConfig = PTReplaceMethod(cls, @selector(initWithFrame:configuration:),
                                                 (IMP)PTInitFrameConfig, NULL);
         PTOrigInitCoder = PTReplaceMethod(cls, @selector(initWithCoder:),
                                           (IMP)PTInitCoder, NULL);
-        {
-            unsigned int count = 0;
-            Method *methods = class_copyMethodList(cls, &count);
-            for (unsigned int i = 0; i < count; i++)
-                if (method_getName(methods[i]) == NSSelectorFromString(@"dealloc"))
-                    PTDeallocDefinedOnWKWebView = YES;
-            free(methods);
-        }
-        PTOrigDealloc = PTReplaceMethod(cls, NSSelectorFromString(@"dealloc"), (IMP)PTDealloc, NULL);
-        [PTDiagnostics log:@"intercept hooks installed loadRequest=%d setDelegate=%d "
-         "initFrameConfig=%d initCoder=%d dealloc=%d",
-         PTOrigLoadRequest != NULL, PTOrigSetNavigationDelegate != NULL,
-         PTOrigInitFrameConfig != NULL, PTOrigInitCoder != NULL,
-         PTOrigDealloc != NULL];
-        [PTDiagnostics log:@"intercept dealloc chain: wkOwnDealloc=%d (super-send otherwise)",
-         PTDeallocDefinedOnWKWebView];
+        [PTDiagnostics log:@"intercept hooks installed loadRequest=%d "
+         "initFrameConfig=%d initCoder=%d (no delegate/KVO/dealloc swizzles)",
+         PTOrigLoadRequest != NULL, PTOrigInitFrameConfig != NULL,
+         PTOrigInitCoder != NULL];
     });
 }
 

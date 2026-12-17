@@ -727,9 +727,10 @@ static void PTTapProcess(MTAudioProcessingTapRef tap, CMItemCount numberFrames,
                 [audioTracks addObjectsFromArray:
                     [item.asset tracksWithMediaType:AVMediaTypeAudio]];
             }
-            [PTDiagnostics log:@"EQ: attach attempt %ld status=%ld itemTracks=%lu audioTracks=%lu source=%@",
+            [PTDiagnostics log:@"EQ: attach attempt %ld status=%ld itemTracks=%lu audioTracks=%lu source=%@ itemError=%@",
              (long)n, (long)item.status, (unsigned long)item.tracks.count,
-             (unsigned long)audioTracks.count, source];
+             (unsigned long)audioTracks.count, source,
+             item.error.localizedDescription ?: @"-"];
 
             if (!audioTracks.count) {
                 if (item.status == AVPlayerItemStatusFailed) {
